@@ -821,7 +821,11 @@ table.comments-table td.name-cell{font-weight:600;color:var(--text-strong);max-w
 
     <div class="section-head">
       <h2>Exposição por hierarquia comercial</h2>
-      <span class="hint">Gerente → Supervisor → Gestor → Cliente</span>
+      <span class="hint" id="hier-hint">Gerente → Supervisor → Gestor → Vertical → Cliente</span>
+    </div>
+    <div style="display:flex;gap:8px;margin-bottom:14px;">
+      <button class="pill-btn primary" id="hier-tab-gerente">Por Gerente</button>
+      <button class="pill-btn" id="hier-tab-vertical">Por Vertical</button>
     </div>
     <div class="breadcrumb" id="hierarchy-breadcrumb"></div>
     <div id="hierarchy-container"></div>
@@ -1440,8 +1444,9 @@ const CLIENT_LEADER_DB = [["BRGRUDPIMA0002","DO NOT USE","Indefinido","DO NOT US
 
 const CLIENT_LEADER_MAP = (function(){
   const map = new Map();
+  const t = v => (v==null ? '' : String(v).trim());
   CLIENT_LEADER_DB.forEach(r=>{
-    map.set(r[0], {clienteNomeBase:r[1], gestor:r[2], supervisor:r[3], gerenteRegional:r[4], vertical:r[5]});
+    map.set(r[0], {clienteNomeBase:t(r[1]), vertical:t(r[2]), gestor:t(r[3]), supervisor:t(r[4]), gerenteRegional:t(r[5])});
   });
   return map;
 })();
@@ -2317,7 +2322,8 @@ const state = {
   records: [],            // enriched, filtered-by-spec records (base mais recente)
   filters: { aging: new Set(AGING_BUCKETS), status: new Set(STATUS_BUCKETS), branch: new Set() },
   trendFilters: { gerente: new Set(), supervisor: new Set() },
-  drill: { gerente: null, supervisor: null },
+    drill: { gerente: null, supervisor: null, gestor: null, vertical: null },
+  hierMode: 'gerente',    // 'gerente' | 'vertical' — define a ordem dos níveis da hierarquia
   comments: new Map(),    // customerGroup -> {acao, responsavel}
   today: startOfDay(new Date()),
   fileName: '',
@@ -2607,13 +2613,14 @@ const account = String(cell(r, cAcct) ?? '').trim();
     const gestor = cleanLeaderName(lead && lead.gestor, 'Sem Gestor Atribuído');
     const supervisor = cleanLeaderName(lead && lead.supervisor, 'Sem Supervisor Atribuído');
     const gerente = cleanLeaderName(lead && lead.gerenteRegional, 'Sem Gerente Atribuído');
+    const vertical = cleanLeaderName(lead && lead.vertical, 'Sem Vertical');
 
     const cls = classifyRecord(due);
 
     out.push({
       account, customerGroup: custGroup, customerName: custName, branch, shipment,
       amount: amt, netDueDate: due,
-      gestor, supervisor, gerente,
+      gestor, supervisor, gerente, vertical,
       agingBucket: cls.agingBucket, statusBucket: cls.statusBucket, isPDDEOMnth: cls.isPDDEOMnth
     });
   }
@@ -2705,7 +2712,8 @@ function enterDashboard(){
   document.getElementById('btn-swap-base').style.display = 'inline-flex';
   document.getElementById('dash-meta').textContent =
     `Base: ${state.fileName} · ${fmtNum(state.records.length)} lançamentos · hoje: ${state.today.toLocaleDateString('pt-BR')}`;
-  state.drill.gerente = null; state.drill.supervisor = null;
+  Object.keys(state.drill).forEach(k=>{ state.drill[k] = null; });
+  state.hierMode = 'gerente';
   BRANCH_BUCKETS = Array.from(new Set(state.records.map(r=>r.branch))).sort((a,b)=>a.localeCompare(b));
   state.filters.branch = new Set(BRANCH_BUCKETS);
   TREND_GERENTE_BUCKETS = Array.from(new Set(state.records.map(r=>r.gerente))).sort((a,b)=>a.localeCompare(b));
@@ -3007,8 +3015,9 @@ function getFilteredRecords(){
    por hierarquia (Gerente/Supervisor) que estiver selecionada no momento */
 function getFilteredRecordsWithDrill(){
   let rows = getFilteredRecords();
-  if(state.drill.gerente) rows = rows.filter(r=>r.gerente===state.drill.gerente);
-  if(state.drill.supervisor) rows = rows.filter(r=>r.supervisor===state.drill.supervisor);
+  ['gerente','supervisor','gestor','vertical'].forEach(k=>{
+    if(state.drill[k]) rows = rows.filter(r=>r[k]===state.drill[k]);
+  });
   return rows;
 }
 
@@ -3092,50 +3101,68 @@ function renderKPIs(filtered){
 function pct(v,total){ return total>0 ? (v/total*100).toLocaleString('pt-BR',{maximumFractionDigits:1})+'%' : '0%'; }
 
 /* ---------- Hierarchy: Gerente -> Supervisor -> Gestor -> Clientes ---------- */
+/* Ordem dos níveis em cada aba. O último nível mostra cards que expandem a tabela de clientes.
+   Para tirar o Vertical do fim da aba "Por Gerente", basta remover 'vertical' do 1º array. */
+const HIER_MODES = {
+  gerente:  ['gerente','supervisor','gestor','vertical'],
+  vertical: ['vertical','gerente','supervisor','gestor']
+};
+const HIER_LABELS = { gerente:'Gerente', supervisor:'Supervisor', gestor:'Gestor', vertical:'Vertical' };
+const HIER_ROOT = { gerente:'Todos os Gerentes', vertical:'Todas as Verticais' };
+
 function renderHierarchy(filtered){
   const crumbEl = document.getElementById('hierarchy-breadcrumb');
   const container = document.getElementById('hierarchy-container');
-  const {gerente, supervisor} = state.drill;
+  const levels = HIER_MODES[state.hierMode];
+  const d = state.drill;
+
+  document.getElementById('hier-hint').textContent = levels.map(l=>HIER_LABELS[l]).join(' → ') + ' → Cliente';
+  document.getElementById('hier-tab-gerente').classList.toggle('primary', state.hierMode==='gerente');
+  document.getElementById('hier-tab-vertical').classList.toggle('primary', state.hierMode==='vertical');
+
+  // quantos níveis já foram selecionados
+  let depth = 0;
+  while(depth < levels.length && d[levels[depth]]) depth++;
 
   // breadcrumb
-  let crumbHtml = `<button class="crumb ${!gerente?'active':''}" data-nav="root">Todos os Gerentes</button>`;
-  if(gerente){
-    crumbHtml += `<span class="sep">/</span><button class="crumb ${!supervisor?'active':''}" data-nav="gerente">${escapeHtml(gerente)}</button>`;
-  }
-  if(supervisor){
-    crumbHtml += `<span class="sep">/</span><span class="crumb active">${escapeHtml(supervisor)}</span>`;
+  let crumbHtml = `<button class="crumb ${depth===0?'active':''}" data-nav="root">${HIER_ROOT[state.hierMode]}</button>`;
+  for(let i=0;i<depth;i++){
+    crumbHtml += `<span class="sep">/</span><button class="crumb ${i===depth-1?'active':''}" data-nav="${i}">${escapeHtml(d[levels[i]])}</button>`;
   }
   crumbEl.innerHTML = crumbHtml;
   crumbEl.querySelectorAll('[data-nav]').forEach(btn=>{
     btn.addEventListener('click', ()=>{
       const nav = btn.dataset.nav;
-      if(nav==='root'){ state.drill.gerente=null; state.drill.supervisor=null; }
-      else if(nav==='gerente'){ state.drill.supervisor=null; }
+      const keep = (nav==='root') ? 0 : parseInt(nav,10)+1;
+      for(let j=keep;j<levels.length;j++) d[levels[j]] = null;
       renderHierarchy(getFilteredRecords());
     });
   });
 
-  if(!gerente){
-    renderCardLevel(container, filtered, r=>r.gerente, (name)=>{
-      state.drill.gerente = name; state.drill.supervisor = null;
+  // registros restritos pelos níveis já selecionados
+  let rows = filtered;
+  for(let i=0;i<depth;i++){ const k = levels[i]; rows = rows.filter(r=>r[k]===d[k]); }
+
+  if(depth < levels.length-1){
+    const key = levels[depth];
+    renderCardLevel(container, rows, r=>r[key], (name)=>{
+      d[key] = name;
+      for(let j=depth+1;j<levels.length;j++) d[levels[j]] = null;
       renderHierarchy(getFilteredRecords());
-    }, 'Gerente');
+    }, HIER_LABELS[key]);
     return;
   }
 
-  const atGerente = filtered.filter(r=>r.gerente===gerente);
-  if(!supervisor){
-    renderCardLevel(container, atGerente, r=>r.supervisor, (name)=>{
-      state.drill.supervisor = name;
-      renderHierarchy(getFilteredRecords());
-    }, 'Supervisor');
-    return;
-  }
-
-  const atSupervisor = atGerente.filter(r=>r.supervisor===supervisor);
-  renderGestorLevel(container, atSupervisor);
+  renderGestorLevel(container, rows, levels[levels.length-1]);
 }
 
+function setHierMode(mode){
+  state.hierMode = mode;
+  Object.keys(state.drill).forEach(k=>{ state.drill[k] = null; });
+  renderHierarchy(getFilteredRecords());
+}
+document.getElementById('hier-tab-gerente').addEventListener('click', ()=>setHierMode('gerente'));
+document.getElementById('hier-tab-vertical').addEventListener('click', ()=>setHierMode('vertical'));
 function renderCardLevel(container, records, keyFn, onSelect, levelLabel){
   const sums = sumBy(records, keyFn);
   const counts = new Map();
@@ -3161,8 +3188,8 @@ function renderCardLevel(container, records, keyFn, onSelect, levelLabel){
   });
 }
 
-function renderGestorLevel(container, records){
-  const sums = sumBy(records, r=>r.gestor);
+function renderGestorLevel(container, records, key){
+  const sums = sumBy(records, r=>r[key]);
   const entries = Array.from(sums.entries()).sort((a,b)=>b[1]-a[1]);
   const max = entries.length ? entries[0][1] : 0;
 
@@ -3175,7 +3202,7 @@ function renderGestorLevel(container, records){
     <button class="hcard" data-gestor="${escapeHtml(name)}" data-idx="${idx}">
       <div class="hc-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
       <div class="hc-value numeric">${fmtBRL(val)}</div>
-      <div class="hc-meta"><span>Gestor</span><span>ver clientes ▾</span></div>
+      <div class="hc-meta"><span>${HIER_LABELS[key]}</span><span>ver clientes ▾</span></div>
       <div class="hc-progress"><span style="width:${max>0?(val/max*100):0}%"></span></div>
     </button>
     <div class="client-detail" id="gestor-detail-${idx}" style="display:none;grid-column:1/-1;"></div>
@@ -3189,7 +3216,7 @@ function renderGestorLevel(container, records){
       container.querySelectorAll('.client-detail').forEach(d=>d.style.display='none');
       if(!isOpen){
         const gestorName = card.dataset.gestor;
-        const clientRecords = records.filter(r=>r.gestor===gestorName);
+        const clientRecords = records.filter(r=>r[key]===gestorName);
         const clientSums = sumBy(clientRecords, r=>r.customerGroup);
         const rows = Array.from(clientSums.entries()).sort((a,b)=>b[1]-a[1]);
         detailEl.innerHTML = `<div class="client-table-wrap"><table class="data-table">
